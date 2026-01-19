@@ -340,12 +340,90 @@ func (inst *Instance) Index() int {
 }
 
 func (inst *Instance) Close() error {
+	inst.dumpTracingTrace()
 	err := inst.impl.Close()
 	if retErr := os.RemoveAll(inst.workdir); err == nil {
 		err = retErr
 	}
 	inst.onClose()
 	return err
+}
+
+const (
+	traceBeginMarker = "__SYZ_TRACING_TRACE_BEGIN__"
+	traceEndMarker   = "__SYZ_TRACING_TRACE_END__"
+)
+
+// dumpTracingTrace collects /sys/kernel/debug/tracing/trace from the VM and stores it on the host.
+// The output is written to <workdir>/result/<timestamp> (timestamp is Unix nanoseconds).
+//
+// This is a best-effort helper: it must never prevent VM shutdown.
+func (inst *Instance) dumpTracingTrace() {
+	// No pool/workdir? Nothing to do.
+	if inst == nil || inst.pool == nil || inst.pool.workdir == "" || inst.impl == nil {
+		return
+	}
+
+	// Keep the timeout small to avoid delaying shutdown for too long.
+	timeout := 10 * time.Second * inst.pool.timeouts.Scale
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Use marker lines to isolate the trace from any concurrent console output.
+	cmd := fmt.Sprintf("sh -c 'echo %s; cat /sys/kernel/debug/tracing/trace 2>/dev/null; echo %s'",
+		traceBeginMarker, traceEndMarker)
+
+	outc, errc, err := inst.impl.Run(ctx, cmd)
+	if err != nil {
+		return
+	}
+
+	var raw []byte
+	for outc != nil || errc != nil {
+		select {
+		case out, ok := <-outc:
+			if !ok {
+				outc = nil
+				continue
+			}
+			raw = append(raw, out...)
+		case <-errc:
+			errc = nil
+		case <-ctx.Done():
+			// Best effort: keep whatever we've collected so far.
+			outc, errc = nil, nil
+		}
+	}
+
+	if len(raw) == 0 {
+		return
+	}
+
+	data := raw
+	if beg := bytes.Index(raw, []byte(traceBeginMarker)); beg >= 0 {
+		if end := bytes.Index(raw[beg+len(traceBeginMarker):], []byte(traceEndMarker)); end >= 0 {
+			// Move to the first byte after begin marker line.
+			start := beg + len(traceBeginMarker)
+			if nl := bytes.IndexByte(raw[start:], '\n'); nl >= 0 {
+				start += nl + 1
+			}
+			finish := beg + len(traceBeginMarker) + end
+			// Trim the trailing newline before end marker (if any).
+			data = bytes.TrimRight(raw[start:finish], "\n")
+		}
+	}
+
+	// Write to the host workdir, not the per-instance temp dir.
+	dir := filepath.Join(inst.pool.workdir, "result")
+	if err := osutil.MkdirAll(dir); err != nil {
+		return
+	}
+	name := fmt.Sprintf("%d", time.Now().UnixNano())
+	path := filepath.Join(dir, name)
+	_ = osutil.WriteFile(path, data)
 }
 
 type Dispatcher = dispatcher.Pool[*Instance]
