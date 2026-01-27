@@ -79,14 +79,19 @@ type Config struct {
 	Snapshot bool `json:"snapshot"`
 	// Magic key used to dongle macOS to the device.
 	AppleSmcOsk string `json:"apple_smc_osk"`
+	// Enable persistence directory sharing via 9p.
+	// When enabled, workdir/persistence is shared to VM at /persistence.
+	// A background process will collect kernel trace every 10 seconds.
+	Persistence bool `json:"persistence"`
 }
 
 type Pool struct {
-	env        *vmimpl.Env
-	cfg        *Config
-	target     *targets.Target
-	archConfig *archConfig
-	version    string
+	env            *vmimpl.Env
+	cfg            *Config
+	target         *targets.Target
+	archConfig     *archConfig
+	version        string
+	persistenceDir string // host path to persistence directory (workdir/persistence)
 }
 
 type instance struct {
@@ -101,17 +106,18 @@ type instance struct {
 	os         string
 	workdir    string
 	vmimpl.SSHOptions
-	timeouts    targets.Timeouts
-	monport     int
-	forwardPort int
-	mon         net.Conn
-	monEnc      *json.Encoder
-	monDec      *json.Decoder
-	rpipe       io.ReadCloser
-	wpipe       io.WriteCloser
-	qemu        *exec.Cmd
-	merger      *vmimpl.OutputMerger
-	files       map[string]string
+	timeouts       targets.Timeouts
+	monport        int
+	forwardPort    int
+	mon            net.Conn
+	monEnc         *json.Encoder
+	monDec         *json.Decoder
+	rpipe          io.ReadCloser
+	wpipe          io.WriteCloser
+	qemu           *exec.Cmd
+	merger         *vmimpl.OutputMerger
+	files          map[string]string
+	persistenceDir string // host path to persistence directory (workdir/persistence)
 	*snapshot
 }
 
@@ -312,12 +318,22 @@ func ctor(env *vmimpl.Env) (vmimpl.Pool, error) {
 	}
 	version := string(bytes.Split(output, []byte{'\n'})[0])
 
+	// Create persistence directory if enabled.
+	persistenceDir := ""
+	if cfg.Persistence {
+		persistenceDir = filepath.Join(env.Workdir, "persistence")
+		if err := osutil.MkdirAll(persistenceDir); err != nil {
+			return nil, fmt.Errorf("failed to create persistence directory: %w", err)
+		}
+	}
+
 	pool := &Pool{
-		env:        env,
-		cfg:        cfg,
-		version:    version,
-		target:     targets.Get(env.OS, env.Arch),
-		archConfig: archConfig,
+		env:            env,
+		cfg:            cfg,
+		version:        version,
+		target:         targets.Get(env.OS, env.Arch),
+		archConfig:     archConfig,
+		persistenceDir: persistenceDir,
 	}
 	return pool, nil
 }
@@ -387,6 +403,7 @@ func (pool *Pool) ctor(workdir, sshkey, sshuser string, index int) (*instance, e
 			Key:  sshkey,
 			User: sshuser,
 		},
+		persistenceDir: pool.persistenceDir,
 	}
 	if pool.env.Snapshot {
 		inst.snapshot = new(snapshot)
@@ -498,6 +515,17 @@ func (inst *instance) boot() error {
 		return vmimpl.MakeBootError(err, bootOutput)
 	}
 	bootOutputStop <- true
+
+	// Mount persistence directory if enabled.
+	if inst.persistenceDir != "" {
+		if err := inst.mountPersistence(); err != nil {
+			return fmt.Errorf("failed to mount persistence directory: %w", err)
+		}
+		if err := inst.startTraceCollection(); err != nil {
+			return fmt.Errorf("failed to start trace collection: %w", err)
+		}
+	}
+
 	return nil
 }
 
@@ -576,6 +604,13 @@ func (inst *instance) buildQemuArgs() ([]string, error) {
 	if inst.cfg.EfiVarsDevice != "" {
 		args = append(args,
 			"-drive", "if=pflash,format=raw,readonly=on,file="+inst.cfg.EfiVarsDevice,
+		)
+	}
+	// Add 9p shared directory for persistence if enabled.
+	if inst.persistenceDir != "" {
+		args = append(args,
+			"-fsdev", fmt.Sprintf("local,id=fsdev_persistence,path=%s,security_model=none", inst.persistenceDir),
+			"-device", "virtio-9p-pci,fsdev=fsdev_persistence,mount_tag=persistence",
 		)
 	}
 	if inst.cfg.AppleSmcOsk != "" {
@@ -786,8 +821,36 @@ func (inst *instance) ssh(args ...string) ([]byte, error) {
 }
 
 func (inst *instance) sshArgs(args ...string) []string {
-	sshArgs := append(vmimpl.SSHArgs(inst.debug, inst.User, inst.Port, false), inst.User+"@localhost")
+	sshArgs := append(vmimpl.SSHArgs(inst.debug, inst.Key, inst.Port, false), inst.User+"@localhost")
 	return append(sshArgs, args...)
+}
+
+// mountPersistence mounts the 9p shared persistence directory in the VM.
+func (inst *instance) mountPersistence() error {
+	cmd := "mkdir -p /persistence && mount -t 9p -o trans=virtio,version=9p2000.L persistence /persistence"
+	if _, err := inst.ssh(cmd); err != nil {
+		return fmt.Errorf("failed to mount persistence: %w", err)
+	}
+	return nil
+}
+
+// startTraceCollection starts a background process in the VM that periodically
+// collects kernel tracing data and saves it to a timestamped file in /persistence.
+func (inst *instance) startTraceCollection() error {
+	if inst.debug {
+		log.Logf(0, "starting trace collection")
+	}
+	// Create a timestamped file and start background trace collection.
+	// The script runs in background and collects trace every 10 seconds.
+	// Use nohup and redirect all I/O to prevent SSH from waiting.
+	// Export TRACEFILE so the subshell can access it.
+	script := "export TRACEFILE=/persistence/$(date +%s); touch $TRACEFILE; " +
+		"nohup sh -c 'cat /sys/kernel/debug/tracing/trace_pipe >> \"$TRACEFILE\" ' " +
+		"</dev/null >/dev/null 2>&1 &"
+	if _, err := inst.ssh(script); err != nil {
+		return fmt.Errorf("failed to start trace collection: %w", err)
+	}
+	return nil
 }
 
 // nolint: lll
