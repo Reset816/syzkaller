@@ -177,9 +177,9 @@ func (pool *Pool) Create(_ context.Context, workdir string, index int) (vmimpl.I
 	}
 	// Remove temp files from previous runs.
 	// rm chokes on bad symlinks so we must remove them first
-	if _, err := inst.adb("shell", "ls /data/syzkaller*"); err == nil {
-		if _, err := inst.adb("shell", "find /data/syzkaller* -type l -exec unlink {} \\;"+
-			" && rm -Rf /data/syzkaller*"); err != nil {
+	if _, err := inst.adb("shell", "ls /data/local/tmp/syzkaller*"); err == nil {
+		if _, err := inst.adb("shell", "find /data/local/tmp/syzkaller* -type l -exec unlink {} \\;"+
+			" && rm -Rf /data/local/tmp/syzkaller*"); err != nil {
 			return nil, err
 		}
 	}
@@ -415,7 +415,7 @@ func (inst *instance) repair() error {
 	inst.waitForBootCompletion()
 
 	// Mount debugfs.
-	if _, err := inst.adb("shell", "ls /sys/kernel/debug"); err != nil {
+	if _, err := inst.adb("shell", "ls /sys/kernel/debug/kcov"); err != nil {
 		log.Logf(2, "debugfs was unmounted mounting")
 		// This prop only exist on Android 12+
 		inst.adb("shell", "setprop persist.dbg.keep_debugfs_mounted 1")
@@ -511,7 +511,7 @@ func (inst *instance) Close() error {
 }
 
 func (inst *instance) Copy(hostSrc string) (string, error) {
-	vmDst := filepath.Join("/data", filepath.Base(hostSrc))
+	vmDst := filepath.Join("/data/local/tmp", filepath.Base(hostSrc))
 	if _, err := inst.adb("push", hostSrc, vmDst); err != nil {
 		return "", err
 	}
@@ -564,7 +564,7 @@ func (inst *instance) Run(ctx context.Context, command string) (
 	if inst.debug {
 		log.Logf(0, "starting: adb shell %v", command)
 	}
-	adb := osutil.Command(inst.adbBin, "-s", inst.device, "shell", "cd /data; "+command)
+	adb := osutil.Command(inst.adbBin, "-s", inst.device, "shell", "cd /data/local/tmp; "+command)
 	adb.Stdout = adbWpipe
 	adb.Stderr = adbWpipeErr
 	if err := adb.Start(); err != nil {
